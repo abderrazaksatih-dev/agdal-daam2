@@ -1,0 +1,10 @@
+{
+  "name": "منصة أكدال للدعم التفاعلي الشامل V3 — متزامنة مباشرة",
+  "short_name": "دعم أكدال V3",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "background_color": "#f1f5f9",
+  "theme_color": "#1e1b4b",
+  "lang": "ar",
+  "dir": "rtl"
+}
