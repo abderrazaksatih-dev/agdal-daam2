@@ -412,10 +412,19 @@
       return /^[A-Z]{1,2}[0-9]{7,11}$/.test(c);
     }
 
+    function hasBinaryOrControlChars(str) {
+      const s = String(str || '');
+      for (let i = 0; i < s.length; i++) {
+        const ch = s.charCodeAt(i);
+        if (ch === 0xFFFD || (ch < 32 && ch !== 9 && ch !== 10 && ch !== 13)) return true;
+      }
+      return false;
+    }
+
     function isCleanStudentName(name) {
       const n = String(name || '').trim();
       if (n.length < 2 || n.length > 90) return false;
-      if (/[� -]/.test(n)) return false;
+      if (hasBinaryOrControlChars(n)) return false;
       return /[؀-ۿA-Za-z]/.test(n);
     }
 
@@ -3172,7 +3181,7 @@
       const trimmed = String(text || '').replace(/^\uFEFF/, '').trim();
       if (!trimmed) return [];
       // Hard guard: reject binary ZIP/XLSX bytes if read as text!
-      if (trimmed.startsWith('PK') || /[\uFFFD\x00-\x08]/.test(trimmed.slice(0, 200))) {
+      if (trimmed.startsWith('PK') || hasBinaryOrControlChars(trimmed.slice(0, 200))) {
         throw new Error('هذا الملف ثنائي (Excel). يرجى اختياره بامتداد .xlsx أو .xls أو حفظه بصيغة CSV UTF-8.');
       }
       if ((filename || '').toLowerCase().endsWith('.json') || trimmed.startsWith('[') || trimmed.startsWith('{')) {
