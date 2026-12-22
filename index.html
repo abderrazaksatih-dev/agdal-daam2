@@ -10,6 +10,7 @@
   <script src="https://cdn.tailwindcss.com/3.4.17"></script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/canvas-confetti@1.9.3/dist/confetti.browser.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
   <style>
     :root {
       --font-ar: 'Cairo', 'Segoe UI', 'Tahoma', system-ui, -apple-system, sans-serif;
@@ -405,6 +406,19 @@
         .toUpperCase();
     }
 
+    function isValidMassarCode(code) {
+      const c = normalizeMassarCode(code);
+      // Real Moroccan Massar code: 1-2 Latin letters + 7-11 digits (e.g. R181026239), strictly ASCII alphanumeric
+      return /^[A-Z]{1,2}[0-9]{7,11}$/.test(c);
+    }
+
+    function isCleanStudentName(name) {
+      const n = String(name || '').trim();
+      if (n.length < 2 || n.length > 90) return false;
+      if (/[� -]/.test(n)) return false;
+      return /[؀-ۿA-Za-z]/.test(n);
+    }
+
     function deduplicateDynamicAddedInPlace() {
       const baseCodes = new Set((baseRosterStudents || []).map(s => normalizeMassarCode(s.code)));
       const delSet = new Set((dynamicDeletedCodes || []).map(c => normalizeMassarCode(c)));
@@ -414,12 +428,12 @@
       (dynamicAddedStudents || []).forEach(s => {
         if (!s || !s.code) { removedCount++; return; }
         const normCode = normalizeMassarCode(s.code);
-        if (!normCode || delSet.has(normCode) || baseCodes.has(normCode) || seen.has(normCode)) {
+        if (!isValidMassarCode(normCode) || !isCleanStudentName(s.name) || delSet.has(normCode) || baseCodes.has(normCode) || seen.has(normCode)) {
           removedCount++;
           return;
         }
         seen.add(normCode);
-        cleaned.push(Object.assign({}, s, { code: normCode }));
+        cleaned.push(Object.assign({}, s, { code: normCode, name: String(s.name).trim() }));
       });
       dynamicAddedStudents = cleaned;
       return removedCount;
@@ -435,9 +449,9 @@
         }
       });
       (dynamicAddedStudents || []).forEach(s => {
-        const c = normalizeMassarCode(s.code);
-        if (c && !delSet.has(c) && !byCode[c]) {
-          byCode[c] = Object.assign({}, s, { code: c });
+        const c = normalizeMassarCode(s && s.code);
+        if (isValidMassarCode(c) && isCleanStudentName(s && s.name) && !delSet.has(c) && !byCode[c]) {
+          byCode[c] = Object.assign({}, s, { code: c, name: String(s.name).trim() });
         }
       });
       decryptedStudents = Object.values(byCode);
@@ -2702,7 +2716,7 @@
           const hasCust = keys.some(k => hasStudentOverride(s.code, k));
           const tr = h('tr', 'hover:bg-indigo-50/40 transition-colors');
 
-          const tdCode = h('td', 'px-2.5 py-2 ltr-code font-black text-indigo-900 whitespace-nowrap', s.code);
+          const tdCode = h('td', 'px-2.5 py-2 ltr-code font-black text-indigo-900 whitespace-nowrap max-w-[130px] truncate', s.code);
           const tdName = h('td', 'px-2.5 py-2 font-extrabold text-slate-900 max-w-[190px]');
           tdName.appendChild(document.createTextNode(s.name));
           if (hasCust) {
@@ -3075,9 +3089,92 @@
       });
     }
 
+    function parseExcelArrayBuffer(arrayBuf, filename) {
+      if (typeof XLSX === 'undefined') {
+        throw new Error('مكتبة قراءة ملفات Excel غير محمّلة حالياً. يرجى التحقق من الاتصال بالإنترنت أو حفظ الملف بصيغة CSV UTF-8.');
+      }
+      const wb = XLSX.read(new Uint8Array(arrayBuf), { type: 'array' });
+      const results = [];
+      const fname = String(filename || '').toLowerCase();
+      const fileHint6 = fname.includes('6') || fname.includes('سادس');
+
+      wb.SheetNames.forEach(sheetName => {
+        const sheet = wb.Sheets[sheetName];
+        if (!sheet) return;
+        const rows = XLSX.utils.sheet_to_json(sheet, { header: 1, defval: '' });
+        const sheetHint6 = fileHint6 || sheetName.includes('6') || sheetName.includes('سادس');
+
+        // Detect header row (if present) or scan rows directly for valid Massar codes!
+        let headerMap = null;
+        for (let r = 0; r < Math.min(rows.length, 20); r++) {
+          const cells = (rows[r] || []).map(x => String(x || '').trim().toLowerCase());
+          const joined = cells.join(' ');
+          if (joined.includes('massar') || joined.includes('مسار') || joined.includes('code') || joined.includes('nom') || joined.includes('الاسم') || joined.includes('الإسم')) {
+            headerMap = cells;
+            break;
+          }
+        }
+
+        for (let i = 0; i < rows.length; i++) {
+          const cols = (rows[i] || []).map(x => String(x == null ? '' : x).trim());
+          if (!cols.some(Boolean)) continue;
+
+          // First try header-mapped row
+          if (headerMap) {
+            const obj = {};
+            headerMap.forEach((hk, idx) => { if (hk) obj[hk] = cols[idx] || ''; });
+            if (!obj.level && !obj.niveau && !obj['المستوى'] && sheetHint6) obj.level = '6APG';
+            const mapped = normalizeImportedStudentRow(obj, null);
+            if (mapped) { results.push(mapped); continue; }
+          }
+
+          // Smart Massar auto-detection: find the cell that is a valid Moroccan Massar code (e.g. R181026239)
+          const codeIdx = cols.findIndex(c => isValidMassarCode(c));
+          if (codeIdx === -1) continue;
+          const code = normalizeMassarCode(cols[codeIdx]);
+
+          // Find student name in neighboring columns (handles single Full Name column OR Nom + Prénom columns!)
+          const textCols = cols
+            .map((v, idx) => ({ v, idx }))
+            .filter(x => x.idx !== codeIdx && isCleanStudentName(x.v) && !/^(5APG|6APG|P1|P2|G\d+|ذكر|أنثى|M|F|\d+)$/i.test(x.v));
+          if (!textCols.length) continue;
+          let fullName = textCols[0].v;
+          if (textCols.length >= 2 && textCols[1].idx === textCols[0].idx + 1 && !textCols[1].v.includes('APG') && textCols[0].v.split(/\s+/).length <= 2 && textCols[1].v.split(/\s+/).length <= 2) {
+            fullName = (textCols[0].v + ' ' + textCols[1].v).trim();
+          }
+
+          const rowJoined = cols.join(' ').toUpperCase();
+          const is6 = rowJoined.includes('6APG') || rowJoined.includes('6AEP') || rowJoined.includes('السادس') || (sheetHint6 && !rowJoined.includes('5APG') && !rowJoined.includes('الخامس'));
+          const level = is6 ? '6APG' : '5APG';
+          const clsMatch = cols.find(c => /^[56](APG|AEP)/i.test(c)) || (level + '-1');
+          const grpMatch = cols.find(c => GROUPS_BY_ID[c.toUpperCase()]) || (BUNDLE.groups[0] ? BUNDLE.groups[0].id : 'G1');
+          const grpObj = GROUPS_BY_ID[grpMatch.toUpperCase()] || BUNDLE.groups[0];
+          const needs = { ar: 'P1', fr: 'P1', math: 'P1' };
+
+          results.push({
+            code,
+            name: fullName,
+            gender: '',
+            dob: '',
+            level,
+            className: clsMatch,
+            group: grpObj.id,
+            groupLabel: grpObj.name,
+            needs,
+            needsLabel: buildNeedsLabel(needs)
+          });
+        }
+      });
+      return results;
+    }
+
     function parseExternalStudentsText(text, filename) {
       const trimmed = String(text || '').replace(/^\uFEFF/, '').trim();
       if (!trimmed) return [];
+      // Hard guard: reject binary ZIP/XLSX bytes if read as text!
+      if (trimmed.startsWith('PK') || /[\uFFFD\x00-\x08]/.test(trimmed.slice(0, 200))) {
+        throw new Error('هذا الملف ثنائي (Excel). يرجى اختياره بامتداد .xlsx أو .xls أو حفظه بصيغة CSV UTF-8.');
+      }
       if ((filename || '').toLowerCase().endsWith('.json') || trimmed.startsWith('[') || trimmed.startsWith('{')) {
         const parsed = JSON.parse(trimmed);
         const arr = Array.isArray(parsed) ? parsed : (Array.isArray(parsed.students) ? parsed.students : []);
@@ -3120,7 +3217,7 @@
       };
       const code = normalizeMassarCode(pick(['code', 'massar', 'code_massar', 'codemassar', 'رقم مسار', 'رمز مسار'], 0));
       const name = pick(['name', 'nom', 'fullname', 'الإسم الكامل', 'الاسم الكامل', 'الاسم', 'الإسم'], 1);
-      if (!code || code.length < 4 || !name) return null;
+      if (!isValidMassarCode(code) || !isCleanStudentName(name)) return null;
       const lvlRaw = pick(['level', 'niveau', 'المستوى'], 2).toUpperCase();
       const level = (lvlRaw.includes('6') || lvlRaw.includes('٦') || lvlRaw.includes('سادس')) ? '6APG' : '5APG';
       const className = pick(['classname', 'classe', 'القسم'], 3) || (level + '-1');
@@ -3169,9 +3266,9 @@
         });
         topRow.appendChild(tplBtn);
 
-        const fileLbl = h('label', 'btn-tap px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold cursor-pointer', '📂 اختيار ملف (CSV أو JSON)');
+        const fileLbl = h('label', 'btn-tap px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold cursor-pointer', '📂 اختيار ملف Excel (.xlsx / .xls / .csv)');
         const fInp = document.createElement('input');
-        fInp.type = 'file'; fInp.accept = '.csv,.txt,.json,text/csv,application/json'; fInp.className = 'hidden';
+        fInp.type = 'file'; fInp.accept = '.xlsx,.xls,.csv,.txt,.json'; fInp.className = 'hidden';
         fileLbl.appendChild(fInp);
         topRow.appendChild(fileLbl);
         body.appendChild(topRow);
@@ -3194,10 +3291,13 @@
         fInp.addEventListener('change', () => {
           const f = fInp.files && fInp.files[0];
           if (!f) return;
+          const isExcelBin = /\.(xlsx|xls)$/i.test(f.name || '');
           const reader = new FileReader();
           reader.onload = () => {
             try {
-              parsedRows = parseExternalStudentsText(String(reader.result || ''), f.name);
+              parsedRows = isExcelBin
+                ? parseExcelArrayBuffer(reader.result, f.name)
+                : parseExternalStudentsText(String(reader.result || ''), f.name);
               if (!parsedRows.length) {
                 previewBox.innerHTML = '<div class="font-bold text-rose-700">لم يتم العثور على أسطر صالحة داخل الملف. تأكد من وجود رقم مسار والإسم الكامل.</div>';
                 impBtn.disabled = true;
@@ -3234,7 +3334,7 @@
               impBtn.disabled = true;
             }
           };
-          reader.readAsText(f, 'UTF-8');
+          if (isExcelBin) reader.readAsArrayBuffer(f); else reader.readAsText(f, 'UTF-8');
         });
 
         impBtn.addEventListener('click', async () => {
